@@ -844,6 +844,55 @@ class NewsTests(unittest.TestCase):
         self.assertIn("Reuters: disabled", result.output)
         self.assertIn("Kobeissi: disabled", result.output)
 
+    def test_kobeissi_permanent_shutdown_is_not_a_retryable_fetch_failure(self):
+        import httpx
+        from sources.kobeissi import run_kobeissi
+
+        retired = b'{"code":"service_discontinued","message":"private detail"}'
+        for status, body, permanent in (
+            (410, retired, True),
+            (410, b'{"code":"resource_gone"}', False),
+            (410, b"not JSON", False),
+            (503, retired, False),
+        ):
+            with (
+                self.subTest(status=status, body=body),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                state_path = Path(tmp, "state.json")
+                state_path.write_text(
+                    json.dumps({"last_seen_id": "42", "status": "ok"})
+                )
+                cfg = {
+                    "kobeissi": {"api_key": "test-key", "state_path": str(state_path)}
+                }
+                response = httpx.Response(
+                    status,
+                    content=body,
+                    request=httpx.Request(
+                        "GET", "https://api.twitterapi.io/twitter/user/tweet_timeline"
+                    ),
+                )
+                with patch(
+                    "sources.kobeissi.make_request", return_value=response
+                ) as send:
+                    result = run_kobeissi(cfg)
+
+                send.assert_called_once()
+                self.assertEqual(result.status, "error")
+                self.assertIsNone(result.publication)
+                self.assertEqual(
+                    result.error_class,
+                    "invalid_source_data" if permanent else "transient_source",
+                )
+                state = json.loads(state_path.read_text())
+                self.assertEqual(state["last_seen_id"], "42")
+                self.assertEqual(state["status"], "error")
+                self.assertEqual(state["error"], result.error)
+                self.assertNotIn("private detail", state["error"])
+                if permanent:
+                    self.assertIn("discontinued", state["error"])
+
     def test_kobeissi_failure_replaces_stale_ok_state_with_typed_error(self):
         from sources.kobeissi import run_kobeissi
 

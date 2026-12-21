@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from http_client import get_shared_client, make_request
 from logging_config import get_logger
 from provider_origins import validate_configured_origin
@@ -94,6 +95,16 @@ def _fetch_bytes(
     return resp.content
 
 
+def _is_provider_shutdown(exc: Exception) -> bool:
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 410:
+        return False
+    try:
+        payload = exc.response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("code") == "service_discontinued"
+
+
 def run_kobeissi(config: dict, count: int = 20) -> NewsCollectionResult:
     """
     Fetch recent Kobeissi Letter tweets via twitterapi.io.
@@ -143,7 +154,15 @@ def run_kobeissi(config: dict, count: int = 20) -> NewsCollectionResult:
             )
         )
     except Exception as exc:
-        error = f"Kobeissi fetch failed: {type(exc).__name__}"
+        # Only the retired provider's explicit shutdown is permanent.
+        discontinued = (
+            api_base == "https://api.twitterapi.io" and _is_provider_shutdown(exc)
+        )
+        error = (
+            "TwitterAPI.io permanently discontinued service (HTTP 410)"
+            if discontinued
+            else f"Kobeissi fetch failed: {type(exc).__name__}"
+        )
         logger.error("kobeissi_fetch_failed", error=error)
         state.update(
             {
@@ -153,7 +172,12 @@ def run_kobeissi(config: dict, count: int = 20) -> NewsCollectionResult:
             }
         )
         atomic_write_json(state_path, state)
-        return NewsCollectionResult([], "error", error, error_class="transient_source")
+        return NewsCollectionResult(
+            [],
+            "error",
+            error,
+            error_class="invalid_source_data" if discontinued else "transient_source",
+        )
 
     if not isinstance(data, dict) or data.get("status") != "success":
         error = "Kobeissi upstream API returned an error"
